@@ -1,77 +1,82 @@
+// Package weather exposes the US National Weather Service API as a kit Domain driver.
+//
+// A multi-domain host (ant) enables it with a single blank import:
+//
+//	import _ "github.com/tamnd/weather-cli/weather"
+//
+// The same Domain also builds the standalone weather binary (see cli.NewApp).
 package weather
 
 import (
 	"context"
-	"net/url"
-	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes weather as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/weather-cli/weather"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// weather:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone weather binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the weather driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the weather driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "weather",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "weather",
-			Short:  "A command line for weather.",
-			Long: `A command line for weather.
-
-weather reads public weather data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+			Short:  "US National Weather Service forecasts and alerts",
+			Long: `weather fetches 7-day forecasts, hourly forecasts, active alerts,
+and station listings from the free US National Weather Service API
+(api.weather.gov). No API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/weather-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `weather page` and
-	// `ant get weather://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// forecast: 7-day forecast by lat/lon
+	kit.Handle(app, kit.OpMeta{
+		Name:    "forecast",
+		Group:   "read",
+		List:    true,
+		Summary: "Fetch 7-day forecast for a lat/lon coordinate (two NWS calls)",
+	}, forecastOp)
 
-	// List op: members of a page, the home of `weather links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// weather://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// hourly: hourly forecast by lat/lon
+	kit.Handle(app, kit.OpMeta{
+		Name:    "hourly",
+		Group:   "read",
+		List:    true,
+		Summary: "Fetch hourly forecast for a lat/lon coordinate",
+	}, hourlyOp)
+
+	// alerts: active alerts by state
+	kit.Handle(app, kit.OpMeta{
+		Name:    "alerts",
+		Group:   "read",
+		List:    true,
+		Summary: "Fetch active weather alerts for a US state (e.g. VA, CA)",
+	}, alertsOp)
+
+	// stations: weather stations by state
+	kit.Handle(app, kit.OpMeta{
+		Name:    "stations",
+		Group:   "read",
+		List:    true,
+		Summary: "List weather stations for a US state",
+	}, stationsOp)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,45 +87,44 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type forecastInput struct {
+	Lat    float64 `kit:"flag" help:"latitude in decimal degrees (e.g. 38.8894)"`
+	Lon    float64 `kit:"flag" help:"longitude in decimal degrees (e.g. -77.0352)"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type hourlyInput struct {
+	Lat    float64 `kit:"flag" help:"latitude in decimal degrees"`
+	Lon    float64 `kit:"flag" help:"longitude in decimal degrees"`
+	Client *Client `kit:"inject"`
+}
+
+type alertsInput struct {
+	State  string  `kit:"flag" help:"US state abbreviation (e.g. VA, CA, TX)"`
+	Client *Client `kit:"inject"`
+}
+
+type stationsInput struct {
+	State  string  `kit:"flag" help:"US state abbreviation (e.g. VA, CA, TX)"`
+	Limit  int     `kit:"flag" help:"maximum number of stations to return"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func forecastOp(ctx context.Context, in forecastInput, emit func(Period) error) error {
+	periods, err := in.Client.Forecast(ctx, in.Lat, in.Lon)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
+	for _, p := range periods {
 		if err := emit(p); err != nil {
 			return err
 		}
@@ -128,46 +132,65 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full weather.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized weather reference: %q", input)
+func hourlyOp(ctx context.Context, in hourlyInput, emit func(Period) error) error {
+	periods, err := in.Client.Hourly(ctx, in.Lat, in.Lon)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	for _, p := range periods {
+		if err := emit(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func alertsOp(ctx context.Context, in alertsInput, emit func(Alert) error) error {
+	alerts, err := in.Client.Alerts(ctx, in.State)
+	if err != nil {
+		return err
+	}
+	for _, a := range alerts {
+		if err := emit(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stationsOp(ctx context.Context, in stationsInput, emit func(Station) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	stations, err := in.Client.Stations(ctx, in.State, limit)
+	if err != nil {
+		return err
+	}
+	for _, s := range stations {
+		if err := emit(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Resolver ---
+
+// Classify turns an input into the canonical (type, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	if input == "" {
+		return "", "", errs.Usage("empty weather reference")
+	}
+	return "forecast", input, nil
+}
+
+// Locate returns the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "forecast":
+		return "https://" + Host + "/points/" + id, nil
+	default:
 		return "", errs.Usage("weather has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
 }
